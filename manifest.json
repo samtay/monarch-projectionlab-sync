@@ -1,0 +1,27 @@
+{
+  "manifest_version": 3,
+  "name": "Monarch → ProjectionLab Sync",
+  "version": "1.0.0",
+  "description": "Sync account balances from Monarch Money to ProjectionLab",
+  "permissions": [
+    "storage",
+    "scripting",
+    "tabs"
+  ],
+  "host_permissions": [
+    "https://api.monarchmoney.com/*",
+    "https://app.projectionlab.com/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Monarch → ProjectionLab Sync",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  }
+}
