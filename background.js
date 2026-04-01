@@ -1,8 +1,10 @@
 // background.js — Service worker for Monarch → ProjectionLab Sync
 
-const MONARCH_API = 'https://api.monarchmoney.com';
-const MONARCH_GRAPHQL = `${MONARCH_API}/graphql`;
-const MONARCH_AUTH = `${MONARCH_API}/auth/login/`;
+// Monarch migrated from api.monarchmoney.com to api.monarch.com; try new endpoint first.
+const MONARCH_GRAPHQL = 'https://api.monarch.com/graphql';
+const MONARCH_AUTH = 'https://api.monarch.com/auth/login/';
+const MONARCH_AUTH_FALLBACK = 'https://api.monarchmoney.com/auth/login/';
+const MONARCH_GRAPHQL_FALLBACK = 'https://api.monarchmoney.com/graphql';
 
 // ─── Utilities ────────────────────────────────────────────────────────────────
 
@@ -23,14 +25,8 @@ async function setStorage(data) {
 
 // ─── Monarch Auth ─────────────────────────────────────────────────────────────
 
-async function loginMonarch({ email, password, mfaCode }) {
-  const stored = await getStorage('deviceUuid');
-  const deviceUuid = stored.deviceUuid || generateUUID();
-  if (!stored.deviceUuid) {
-    await setStorage({ deviceUuid });
-  }
-
-  const response = await fetch(MONARCH_AUTH, {
+async function monarchAuthFetch(url, bodyObj) {
+  return fetch(url, {
     method: 'POST',
     headers: {
       accept: 'application/json',
@@ -40,17 +36,35 @@ async function loginMonarch({ email, password, mfaCode }) {
       'User-Agent':
         'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
     },
-    body: JSON.stringify({
-      username: email,
-      password,
-      device_uuid: deviceUuid,
-      trusted_device: false,
-      supports_mfa: true,
-      supports_email_otp: true,
-      supports_recaptcha: false,
-      totp: mfaCode || null,
-    }),
+    body: JSON.stringify(bodyObj),
   });
+}
+
+async function loginMonarch({ email, password, mfaCode }) {
+  const stored = await getStorage('deviceUuid');
+  const deviceUuid = stored.deviceUuid || generateUUID();
+  if (!stored.deviceUuid) {
+    await setStorage({ deviceUuid });
+  }
+
+  const loginBody = {
+    username: email,
+    password,
+    device_uuid: deviceUuid,
+    trusted_device: false,
+    supports_mfa: true,
+    supports_email_otp: true,
+    supports_recaptcha: false,
+    totp: mfaCode || null,
+  };
+
+  // Try new endpoint, fall back to legacy if network-level failure
+  let response;
+  try {
+    response = await monarchAuthFetch(MONARCH_AUTH, loginBody);
+  } catch {
+    response = await monarchAuthFetch(MONARCH_AUTH_FALLBACK, loginBody);
+  }
 
   const body = await response.json().catch(() => ({}));
 
@@ -99,8 +113,8 @@ const GET_ACCOUNTS_QUERY = `
   }
 `;
 
-async function fetchMonarchAccounts(token) {
-  const response = await fetch(MONARCH_GRAPHQL, {
+async function monarchGraphqlFetch(url, token, body) {
+  return fetch(url, {
     method: 'POST',
     headers: {
       accept: '*/*',
@@ -109,8 +123,19 @@ async function fetchMonarchAccounts(token) {
       'content-type': 'application/json',
       Origin: 'https://app.monarchmoney.com',
     },
-    body: JSON.stringify({ query: GET_ACCOUNTS_QUERY }),
+    body: JSON.stringify(body),
   });
+}
+
+async function fetchMonarchAccounts(token) {
+  const gqlBody = { query: GET_ACCOUNTS_QUERY };
+
+  let response;
+  try {
+    response = await monarchGraphqlFetch(MONARCH_GRAPHQL, token, gqlBody);
+  } catch {
+    response = await monarchGraphqlFetch(MONARCH_GRAPHQL_FALLBACK, token, gqlBody);
+  }
 
   if (response.status === 401 || response.status === 403) {
     // Clear stale token
