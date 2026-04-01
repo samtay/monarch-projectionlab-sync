@@ -269,16 +269,28 @@ async function runSync() {
   const monarchAccounts = await fetchMonarchAccounts(stored.monarchToken);
   const balanceById = new Map(monarchAccounts.map(a => [a.id, a.balance]));
 
-  // Build the list of updates (only mapped accounts with known balances)
-  const updates = stored.accountMappings
-    .filter(m => m.monarchId && m.plId && balanceById.has(m.monarchId))
-    .map(m => ({
-      monarchId: m.monarchId,
-      monarchName: m.monarchName,
-      plId: m.plId,
-      plName: m.plName,
-      balance: balanceById.get(m.monarchId),
-    }));
+  // Group mappings by PL account, summing balances when multiple Monarch accounts
+  // point at the same PL account (e.g. two joint checking accounts → one PL entry).
+  const plGroups = new Map(); // plId → { plId, plName, balance, monarchNames[] }
+
+  for (const m of stored.accountMappings) {
+    if (!m.monarchId || !m.plId || !balanceById.has(m.monarchId)) continue;
+    const balance = balanceById.get(m.monarchId);
+    if (plGroups.has(m.plId)) {
+      const group = plGroups.get(m.plId);
+      group.balance += balance;
+      group.monarchNames.push(m.monarchName);
+    } else {
+      plGroups.set(m.plId, {
+        plId: m.plId,
+        plName: m.plName,
+        balance,
+        monarchNames: [m.monarchName],
+      });
+    }
+  }
+
+  const updates = [...plGroups.values()];
 
   if (updates.length === 0) {
     return { synced: 0, skipped: stored.accountMappings.length, results: [] };

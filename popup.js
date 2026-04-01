@@ -332,9 +332,12 @@ syncNowBtn.addEventListener('click', async () => {
       const div = document.createElement('div');
       div.className = `log-item ${item.success ? 'success' : 'error'}`;
       if (item.success) {
-        div.innerHTML = `<span class="log-icon">✓</span><span>${escHtml(item.monarchName)} → ${escHtml(item.plName)}: <strong>${fmtCurrency(item.balance)}</strong></span>`;
+        const sources = Array.isArray(item.monarchNames)
+          ? item.monarchNames.map(escHtml).join(' + ')
+          : escHtml(item.monarchName);
+        div.innerHTML = `<span class="log-icon">✓</span><span>${sources} → ${escHtml(item.plName)}: <strong>${fmtCurrency(item.balance)}</strong></span>`;
       } else {
-        div.innerHTML = `<span class="log-icon">✗</span><span>${escHtml(item.monarchName)}: ${escHtml(item.error || 'Unknown error')}</span>`;
+        div.innerHTML = `<span class="log-icon">✗</span><span>${escHtml(item.plName)}: ${escHtml(item.error || 'Unknown error')}</span>`;
       }
       syncLogEl.appendChild(div);
     }
