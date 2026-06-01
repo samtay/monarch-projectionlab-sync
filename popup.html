@@ -33,25 +33,17 @@
 
       <!-- Connected state -->
       <div id="monarchConnected" class="hidden">
-        <p class="muted">Your Monarch session is active.</p>
+        <p class="muted">Connected. Balances are read through your open Monarch tab.</p>
         <button id="disconnectBtn" class="btn btn-outline btn-sm">Disconnect</button>
       </div>
 
-      <!-- Login form -->
+      <!-- Connect via logged-in tab -->
       <div id="monarchForm">
-        <div class="field">
-          <label for="monarchEmail">Email</label>
-          <input type="email" id="monarchEmail" placeholder="you@example.com" autocomplete="email">
-        </div>
-        <div class="field">
-          <label for="monarchPassword">Password</label>
-          <input type="password" id="monarchPassword" placeholder="••••••••" autocomplete="current-password">
-        </div>
-        <div class="field hidden" id="mfaField">
-          <label for="monarchMfa">Two-Factor Code</label>
-          <input type="text" id="monarchMfa" placeholder="6-digit code" maxlength="6" inputmode="numeric">
-          <span class="field-hint">Enter the code from your authenticator app.</span>
-        </div>
+        <p class="muted">
+          Open <strong>app.monarch.com</strong> in a tab and log in, then click Connect.
+          The extension reads your balances through that tab — no password or
+          two-factor code needed here.
+        </p>
         <button id="connectBtn" class="btn btn-primary">Connect to Monarch</button>
       </div>
 

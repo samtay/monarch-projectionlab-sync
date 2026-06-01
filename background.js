@@ -1,19 +1,6 @@
 // background.js — Service worker for Monarch → ProjectionLab Sync
 
-// Monarch migrated from api.monarchmoney.com to api.monarch.com; try new endpoint first.
-const MONARCH_GRAPHQL = 'https://api.monarch.com/graphql';
-const MONARCH_AUTH = 'https://api.monarch.com/auth/login/';
-const MONARCH_AUTH_FALLBACK = 'https://api.monarchmoney.com/auth/login/';
-const MONARCH_GRAPHQL_FALLBACK = 'https://api.monarchmoney.com/graphql';
-
 // ─── Utilities ────────────────────────────────────────────────────────────────
-
-function generateUUID() {
-  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, c => {
-    const r = (Math.random() * 16) | 0;
-    return (c === 'x' ? r : (r & 0x3) | 0x8).toString(16);
-  });
-}
 
 async function getStorage(...keys) {
   return chrome.storage.local.get(keys.length === 1 ? keys[0] : keys);
@@ -23,74 +10,168 @@ async function setStorage(data) {
   return chrome.storage.local.set(data);
 }
 
-// ─── Monarch Auth ─────────────────────────────────────────────────────────────
+// ─── Monarch Access (via logged-in tab) ─────────────────────────────────────────
+//
+// Monarch's API sits behind bot protection that blocks requests not originating
+// from a real browser page (header spoofing alone doesn't beat it). Instead of
+// authenticating from the extension, we run Monarch's GraphQL queries *inside* a
+// tab the user is already logged into. Those requests carry the genuine origin,
+// cookies, and session token, so they pass the WAF. No login/2FA needed here.
 
-async function monarchAuthFetch(url, bodyObj) {
-  return fetch(url, {
-    method: 'POST',
-    headers: {
-      accept: 'application/json',
-      'client-platform': 'web',
-      'content-type': 'application/json',
-      Origin: 'https://app.monarchmoney.com',
-      'User-Agent':
-        'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-    },
-    body: JSON.stringify(bodyObj),
+async function findMonarchTab() {
+  const tabs = await chrome.tabs.query({
+    url: ['https://app.monarch.com/*', 'https://app.monarchmoney.com/*'],
   });
+  return tabs[0] || null;
 }
 
-async function loginMonarch({ email, password, mfaCode }) {
-  const stored = await getStorage('deviceUuid');
-  const deviceUuid = stored.deviceUuid || generateUUID();
-  if (!stored.deviceUuid) {
-    await setStorage({ deviceUuid });
-  }
-
-  const loginBody = {
-    username: email,
-    password,
-    device_uuid: deviceUuid,
-    trusted_device: false,
-    supports_mfa: true,
-    supports_email_otp: true,
-    supports_recaptcha: false,
-    totp: mfaCode || null,
-  };
-
-  // Try new endpoint, fall back to legacy if network-level failure
-  let response;
-  try {
-    response = await monarchAuthFetch(MONARCH_AUTH, loginBody);
-  } catch {
-    response = await monarchAuthFetch(MONARCH_AUTH_FALLBACK, loginBody);
-  }
-
-  const body = await response.json().catch(() => ({}));
-
-  if (!response.ok) {
-    // Check for MFA requirement
-    if (
-      response.status === 403 ||
-      body.mfa_required ||
-      body.detail?.toLowerCase().includes('mfa') ||
-      body.detail?.toLowerCase().includes('two-factor')
-    ) {
-      return { mfaRequired: true };
+// Runs inside the Monarch page context (world: MAIN). Monarch authenticates the
+// web app with an httpOnly session cookie, so issuing the GraphQL request from
+// the page's own origin with `credentials: 'include'` attaches that cookie
+// automatically — and because the request originates from the real page it also
+// passes Monarch's bot protection. (If a bearer token is ever found in
+// localStorage we include it too, but current Monarch stores none.)
+//
+// ALWAYS resolves to a plain, serializable object — { json } or { error } — and
+// never throws, since errors thrown across the MAIN-world boundary are lost
+// (they come back as a null result).
+function monarchPageQuery(query, variables) {
+  function deepFindToken(value, depth) {
+    if (depth > 8 || value == null) return null;
+    if (typeof value === 'string') {
+      const s = value.trim();
+      if (s.startsWith('{') || s.startsWith('[')) {
+        try {
+          return deepFindToken(JSON.parse(s), depth + 1);
+        } catch {
+          return null;
+        }
+      }
+      return null;
     }
-    throw new Error(body.detail || body.message || `Login failed (${response.status})`);
+    if (typeof value !== 'object') return null;
+    for (const [k, v] of Object.entries(value)) {
+      if (k.toLowerCase() === 'token' && typeof v === 'string' && v.length > 20) {
+        return v;
+      }
+      const found = deepFindToken(v, depth + 1);
+      if (found) return found;
+    }
+    return null;
   }
 
-  if (body.mfa_required || body.isMFARequired) {
-    return { mfaRequired: true };
+  try {
+    let token = null;
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i);
+      const raw = localStorage.getItem(key) || '';
+      if (
+        /token/i.test(key) &&
+        !/csrf|refresh|device|expo|gist|userleap|sprig/i.test(key) &&
+        raw.length > 20 &&
+        !raw.startsWith('{') &&
+        !raw.startsWith('[')
+      ) {
+        token = raw.replace(/^"|"$/g, '');
+        break;
+      }
+      const found = deepFindToken(raw, 0);
+      if (found) {
+        token = found;
+        break;
+      }
+    }
+
+    const headers = {
+      accept: '*/*',
+      'client-platform': 'web',
+      'content-type': 'application/json',
+    };
+    if (token) headers.authorization = 'Token ' + token;
+
+    // Monarch uses Django session auth, which requires the CSRF token from the
+    // (non-httpOnly) csrftoken cookie echoed back in the X-CSRFToken header.
+    function getCookie(name) {
+      const parts = document.cookie ? document.cookie.split('; ') : [];
+      for (const part of parts) {
+        const eq = part.indexOf('=');
+        if (eq > -1 && part.slice(0, eq) === name) {
+          return decodeURIComponent(part.slice(eq + 1));
+        }
+      }
+      return null;
+    }
+    const csrf = getCookie('csrftoken') || getCookie('csrf') || getCookie('XSRF-TOKEN');
+    if (csrf) headers['X-CSRFToken'] = csrf;
+
+    const apiBase = location.origin.replace('://app.', '://api.');
+    return fetch(apiBase + '/graphql', {
+      method: 'POST',
+      credentials: 'include',
+      headers,
+      body: JSON.stringify({ query, variables: variables || {} }),
+    })
+      .then(async r => {
+        const text = await r.text();
+        if (r.status === 401 || r.status === 403) {
+          return {
+            error:
+              'Monarch rejected the request (' +
+              r.status +
+              '). Make sure the Monarch tab is logged in (reload it if needed), then retry. ' +
+              '[csrf ' +
+              (csrf ? 'sent' : 'NOT FOUND') +
+              '] Body: ' +
+              text.slice(0, 200),
+          };
+        }
+        if (!r.ok) {
+          return { error: 'Monarch API error (' + r.status + '): ' + text.slice(0, 200) };
+        }
+        try {
+          return { json: JSON.parse(text) };
+        } catch {
+          return { error: 'Monarch returned a non-JSON response: ' + text.slice(0, 200) };
+        }
+      })
+      .catch(e => ({
+        error: 'Network error calling Monarch: ' + (e && e.message ? e.message : String(e)),
+      }));
+  } catch (e) {
+    return Promise.resolve({ error: e && e.message ? e.message : String(e) });
+  }
+}
+
+// Executes a GraphQL query inside the user's logged-in Monarch tab.
+async function queryMonarch(query, variables) {
+  const tab = await findMonarchTab();
+  if (!tab) {
+    throw new Error(
+      'Monarch is not open. Open https://app.monarch.com in a tab and log in, then try again.'
+    );
   }
 
-  if (!body.token) {
-    throw new Error('Login response did not include a token.');
+  const results = await chrome.scripting.executeScript({
+    target: { tabId: tab.id },
+    world: 'MAIN',
+    func: monarchPageQuery,
+    args: [query, variables || null],
+  });
+
+  if (results[0]?.error) {
+    throw new Error(results[0].error.message);
   }
 
-  await setStorage({ monarchToken: body.token });
-  return { token: body.token };
+  const out = results[0]?.result;
+  if (!out) {
+    throw new Error(
+      'No response from the Monarch tab. Reload the Monarch tab (and make sure it is logged in), then try again.'
+    );
+  }
+  if (out.error) {
+    throw new Error(out.error);
+  }
+  return out.json;
 }
 
 // ─── Monarch Data ─────────────────────────────────────────────────────────────
@@ -113,41 +194,8 @@ const GET_ACCOUNTS_QUERY = `
   }
 `;
 
-async function monarchGraphqlFetch(url, token, body) {
-  return fetch(url, {
-    method: 'POST',
-    headers: {
-      accept: '*/*',
-      authorization: `Token ${token}`,
-      'client-platform': 'web',
-      'content-type': 'application/json',
-      Origin: 'https://app.monarchmoney.com',
-    },
-    body: JSON.stringify(body),
-  });
-}
-
-async function fetchMonarchAccounts(token) {
-  const gqlBody = { query: GET_ACCOUNTS_QUERY };
-
-  let response;
-  try {
-    response = await monarchGraphqlFetch(MONARCH_GRAPHQL, token, gqlBody);
-  } catch {
-    response = await monarchGraphqlFetch(MONARCH_GRAPHQL_FALLBACK, token, gqlBody);
-  }
-
-  if (response.status === 401 || response.status === 403) {
-    // Clear stale token
-    await chrome.storage.local.remove('monarchToken');
-    throw new Error('Monarch session expired. Please reconnect in the Connect tab.');
-  }
-
-  if (!response.ok) {
-    throw new Error(`Monarch API error (${response.status})`);
-  }
-
-  const json = await response.json();
+async function fetchMonarchAccounts() {
+  const json = await queryMonarch(GET_ACCOUNTS_QUERY);
 
   if (json.errors?.length) {
     throw new Error(json.errors[0].message || 'GraphQL error from Monarch');
@@ -162,6 +210,7 @@ async function fetchMonarchAccounts(token) {
           name: acct.displayName,
           balance: acct.displayBalance,
           type: summary.type.display,
+          typeName: summary.type.name,
           isAsset: acct.isAsset,
         });
       }
@@ -256,17 +305,22 @@ async function pushBalancesToPL({ plApiKey, updates }) {
 
 // ─── Sync ─────────────────────────────────────────────────────────────────────
 
-async function runSync() {
-  const stored = await getStorage(['monarchToken', 'plApiKey', 'accountMappings']);
+// Monarch uses 'credit' as the type name for credit cards (distinct from loans/mortgages).
+function isCreditCard(mapping) {
+  const name = (mapping.typeName || '').toLowerCase();
+  return name === 'credit' || name === 'credit_card';
+}
 
-  if (!stored.monarchToken) throw new Error('Not connected to Monarch. Go to the Connect tab.');
+async function runSync() {
+  const stored = await getStorage(['plApiKey', 'accountMappings']);
+
   if (!stored.plApiKey) throw new Error('ProjectionLab API key not set. Go to the Connect tab.');
   if (!stored.accountMappings?.length) {
     throw new Error('No account mappings configured. Go to the Accounts tab.');
   }
 
-  // Fetch current balances from Monarch
-  const monarchAccounts = await fetchMonarchAccounts(stored.monarchToken);
+  // Fetch current balances from Monarch (runs inside your logged-in Monarch tab)
+  const monarchAccounts = await fetchMonarchAccounts();
   const balanceById = new Map(monarchAccounts.map(a => [a.id, a.balance]));
 
   // Group mappings by PL account, summing balances when multiple Monarch accounts
@@ -275,16 +329,18 @@ async function runSync() {
 
   for (const m of stored.accountMappings) {
     if (!m.monarchId || !m.plId || !balanceById.has(m.monarchId)) continue;
-    const balance = balanceById.get(m.monarchId);
+    // Only credit cards subtract — other liabilities (mortgages, loans) stay positive
+    const raw = balanceById.get(m.monarchId);
+    const signed = isCreditCard(m) ? -raw : raw;
     if (plGroups.has(m.plId)) {
       const group = plGroups.get(m.plId);
-      group.balance += balance;
+      group.balance += signed;
       group.monarchNames.push(m.monarchName);
     } else {
       plGroups.set(m.plId, {
         plId: m.plId,
         plName: m.plName,
-        balance,
+        balance: signed,
         monarchNames: [m.monarchName],
       });
     }
@@ -318,20 +374,20 @@ async function dispatch(message) {
   const { type, payload = {} } = message;
 
   switch (type) {
-    case 'LOGIN_MONARCH': {
-      const result = await loginMonarch(payload);
-      return result;
+    case 'CONNECT_MONARCH': {
+      // Verify we can reach Monarch through the user's logged-in tab.
+      const accounts = await fetchMonarchAccounts();
+      await setStorage({ monarchConnected: true });
+      return { connected: true, accountCount: accounts.length };
     }
 
     case 'DISCONNECT_MONARCH': {
-      await chrome.storage.local.remove('monarchToken');
+      await chrome.storage.local.remove('monarchConnected');
       return { success: true };
     }
 
     case 'FETCH_MONARCH_ACCOUNTS': {
-      const { monarchToken } = await getStorage('monarchToken');
-      if (!monarchToken) throw new Error('Not connected to Monarch.');
-      return fetchMonarchAccounts(monarchToken);
+      return fetchMonarchAccounts();
     }
 
     case 'FETCH_PL_ACCOUNTS': {
@@ -356,9 +412,9 @@ async function dispatch(message) {
     }
 
     case 'GET_STATUS': {
-      const s = await getStorage(['monarchToken', 'plApiKey', 'accountMappings', 'lastSyncTime']);
+      const s = await getStorage(['monarchConnected', 'plApiKey', 'accountMappings', 'lastSyncTime']);
       return {
-        connected: !!s.monarchToken,
+        connected: !!s.monarchConnected,
         plConfigured: !!s.plApiKey,
         mappingCount: s.accountMappings?.length || 0,
         lastSyncTime: s.lastSyncTime || null,

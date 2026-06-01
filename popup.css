@@ -328,6 +328,25 @@ header {
 .monarch-balance.positive { color: #059669; }
 .monarch-balance.negative { color: #dc2626; }
 
+.sign-badge {
+  display: inline-block;
+  font-size: 10px;
+  font-weight: 700;
+  padding: 1px 5px;
+  border-radius: 3px;
+  line-height: 1.4;
+}
+
+.sign-badge.adds {
+  background: #d1fae5;
+  color: #065f46;
+}
+
+.sign-badge.subtracts {
+  background: #fee2e2;
+  color: #991b1b;
+}
+
 .arrow-icon {
   color: #d1d5db;
   font-size: 13px;

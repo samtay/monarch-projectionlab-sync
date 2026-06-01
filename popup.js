@@ -97,35 +97,20 @@ function applyStatus(status) {
 const connectBtn = document.getElementById('connectBtn');
 const disconnectBtn = document.getElementById('disconnectBtn');
 const monarchStatusEl = document.getElementById('monarchStatus');
-const mfaField = document.getElementById('mfaField');
 
 connectBtn.addEventListener('click', async () => {
-  const email = document.getElementById('monarchEmail').value.trim();
-  const password = document.getElementById('monarchPassword').value;
-  const mfaCode = document.getElementById('monarchMfa').value.trim();
-
-  if (!email || !password) {
-    showAlert(monarchStatusEl, 'Please enter your email and password.', 'error');
-    return;
-  }
-
   connectBtn.disabled = true;
-  showAlert(monarchStatusEl, 'Signing in to Monarch…', 'loading');
+  showAlert(monarchStatusEl, 'Checking your Monarch tab…', 'loading');
 
   try {
-    const result = await send('LOGIN_MONARCH', { email, password, mfaCode: mfaCode || null });
-
-    if (result.mfaRequired) {
-      mfaField.classList.remove('hidden');
-      document.getElementById('monarchMfa').focus();
-      showAlert(monarchStatusEl, 'Two-factor code required. Enter the 6-digit code from your authenticator app, then click Connect again.', 'info');
-      connectBtn.disabled = false;
-      return;
-    }
-
-    // Success
+    const result = await send('CONNECT_MONARCH');
     hideAlert(monarchStatusEl);
     applyStatus({ connected: true });
+    showAlert(
+      monarchStatusEl,
+      `Connected — found ${result.accountCount} Monarch account${result.accountCount === 1 ? '' : 's'}.`,
+      'success'
+    );
   } catch (e) {
     showAlert(monarchStatusEl, e.message, 'error');
   } finally {
@@ -135,10 +120,6 @@ connectBtn.addEventListener('click', async () => {
 
 disconnectBtn.addEventListener('click', async () => {
   await send('DISCONNECT_MONARCH');
-  document.getElementById('monarchEmail').value = '';
-  document.getElementById('monarchPassword').value = '';
-  document.getElementById('monarchMfa').value = '';
-  mfaField.classList.add('hidden');
   applyStatus({ connected: false });
 });
 
@@ -224,6 +205,9 @@ async function renderMappings() {
     const balanceClass = acct.balance >= 0 ? 'positive' : 'negative';
     const balanceStr = (acct.balance < 0 ? '-' : '') + fmtCurrency(acct.balance);
     const savedPlId = savedMap.get(acct.id) || '';
+    const signBadge = acct.isAsset
+      ? '<span class="sign-badge adds">+</span>'
+      : '<span class="sign-badge subtracts">−</span>';
 
     const row = document.createElement('div');
     row.className = 'mapping-row';
@@ -233,6 +217,7 @@ async function renderMappings() {
         <div class="monarch-meta">
           <span class="monarch-type">${escHtml(acct.type)}</span>
           <span class="monarch-balance ${balanceClass}">${balanceStr}</span>
+          ${signBadge}
         </div>
       </div>
       <span class="arrow-icon">→</span>
@@ -240,6 +225,8 @@ async function renderMappings() {
         class="pl-select"
         data-monarch-id="${escHtml(acct.id)}"
         data-monarch-name="${escHtml(acct.name)}"
+        data-is-asset="${acct.isAsset ? 'true' : 'false'}"
+        data-type-name="${escHtml(acct.typeName || '')}"
       >
         <option value="">— skip —</option>
         ${plOptions}
@@ -269,6 +256,8 @@ saveMappingsBtn.addEventListener('click', async () => {
         monarchName: sel.dataset.monarchName,
         plId: sel.value,
         plName: opt.dataset.name || opt.text,
+        isAsset: sel.dataset.isAsset === 'true',
+        typeName: sel.dataset.typeName || '',
       });
     }
   });

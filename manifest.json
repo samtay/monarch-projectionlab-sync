@@ -9,6 +9,8 @@
     "tabs"
   ],
   "host_permissions": [
+    "https://app.monarch.com/*",
+    "https://app.monarchmoney.com/*",
     "https://api.monarch.com/*",
     "https://api.monarchmoney.com/*",
     "https://app.projectionlab.com/*"
